@@ -1,0 +1,32 @@
+# Ignore everything by default, then explicitly allow repo essentials.
+*
+!*/
+
+!.gitignore
+!README.md
+!requirements.txt
+!alumni_job_title_recommender.ipynb
+!script.py
+
+# Private/raw data and generated artifacts.
+*.xlsx
+*.xls
+*.csv
+artifacts/
+data/
+outputs/
+alumni_job_title_recommender_xlsx_matched.ipynb
+
+# Local environments and runtime files.
+venv/
+.env
+.ipynb_checkpoints/
+__pycache__/
+*.py[cod]
+
+# Tool caches and logs.
+.cache/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.log

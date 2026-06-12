@@ -1,0 +1,12 @@
+pandas
+openpyxl
+numpy
+scikit-learn
+sentence-transformers
+faiss-cpu
+xgboost
+shap
+matplotlib
+joblib
+jupyter
+ipykernel
