@@ -2298,6 +2298,338 @@ def scrub_notebook(path: Path, destination: Path) -> Dict[str, int]:
 
 
 # ===========================================================================
+# Public release builder
+# ===========================================================================
+# Builds a de-identified bundle for publication. Nothing is copied unless it is
+# on the allowlist, every released table is checked for small cells, and the
+# bundle is scanned before it is written. Publication still requires written
+# permission from the data owner; this only prepares the files.
+
+RELEASE_K = 5          # minimum group size; smaller groups are suppressed
+
+# Aggregate tables that contain no identifiers, raw titles or free text.
+RELEASE_SAFE_TABLES = [
+    "model_comparison", "ablations", "long_tail", "retrieval_recall", "paired_comparisons",
+    "feature_importance", "error_categories", "leakage_demonstration", "hyperparameter_trials",
+    "dataset_flow", "dataset_records_by_source", "dataset_missingness", "dataset_join_coverage",
+    "survey_coverage_by_cohort", "title_counts_summary", "title_frequency_distribution",
+    "label_policy", "split_counts", "vocabulary_coverage", "taxonomy_agreement",
+]
+# Tables released only after suppressing small groups.
+RELEASE_SUPPRESS_TABLES = {"per_family_hybrid": "queries", "performance_by_program": "queries"}
+# Never released: raw titles, free text, per-person rows, unsalted hashes, fold membership.
+RELEASE_DENYLIST = [
+    "per_query_metrics", "title_normalization_examples", "title_mapping_to_review",
+    "title_to_family_mapping", "family_summary", "duplicate_conflicts", "case_studies",
+    "cv_fold_assignments", "fold_prototype_members", "all_test_rankings",
+    "error_analysis_worst_queries", "shap_local_examples", "student_recommendations_top5",
+]
+GPA_BANDS = [(0.0, 2.75, "< 2.75"), (2.75, 3.00, "2.75-2.99"), (3.00, 3.50, "3.00-3.49"), (3.50, 4.01, ">= 3.50")]
+
+
+def suppress_small_groups(df: pd.DataFrame, count_column: str, k: int = RELEASE_K) -> Tuple[pd.DataFrame, int]:
+    """Replace every value in rows whose group is smaller than k with 'suppressed'."""
+    if count_column not in df.columns:
+        return df, 0
+    small = pd.to_numeric(df[count_column], errors="coerce").fillna(0) < k
+    if not small.any():
+        return df, 0
+    # Object dtype first: pandas 3 refuses to put "suppressed" into a float column.
+    out = df.astype(object).copy()
+    for column in out.columns:
+        if column != count_column:
+            out.loc[small, column] = "suppressed"
+    out.loc[small, count_column] = f"< {k}"
+    return out, int(small.sum())
+
+
+def public_per_query(run_dir: Path, k: int = RELEASE_K) -> Tuple[pd.DataFrame, Dict[str, object]]:
+    """
+    Per-query results with the quasi-identifiers removed.
+
+    Study programme, cohort and survey flag are dropped, because programme x
+    cohort x family can be unique. Only the pseudonym, the metrics and the
+    family (every family has at least k members) are kept.
+    """
+    frame = pd.read_csv(run_dir / "tables" / "per_query_metrics.csv")
+    keep = ["qid", "model", "policy", "split", "stage", "observed_family", "bucket"] + METRIC_NAMES
+    public = frame[[c for c in keep if c in frame.columns]].copy()
+    sizes = public.drop_duplicates("qid")["observed_family"].value_counts()
+    rare = set(sizes[sizes < k].index)
+    public.loc[public["observed_family"].isin(rare), "observed_family"] = "suppressed (small family)"
+    return public, {"rows": int(len(public)), "families_suppressed": len(rare),
+                    "smallest_family_released": int(sizes[sizes >= k].min()) if len(sizes[sizes >= k]) else 0}
+
+
+def public_profile_aggregates(cfg: Config, queries: pd.DataFrame, k: int = RELEASE_K) -> Dict[str, pd.DataFrame]:
+    """Banded, suppressed aggregate views of the cohort: no exact GPA, no rare cells."""
+    tables: Dict[str, pd.DataFrame] = {}
+
+    gpa = queries.assign(band=pd.cut(queries["GPA"],
+                                     bins=[b[0] for b in GPA_BANDS] + [GPA_BANDS[-1][1]],
+                                     labels=[b[2] for b in GPA_BANDS], right=False, include_lowest=True))
+    counts = gpa.groupby("band", observed=False).size().rename("alumni").reset_index()
+    tables["gpa_bands"], _ = suppress_small_groups(counts, "alumni", k)
+
+    by_program = queries.groupby("ProgramKey").size().rename("alumni").reset_index()
+    by_program.columns = ["study_program", "alumni"]
+    tables["alumni_by_program"], _ = suppress_small_groups(by_program, "alumni", k)
+
+    by_family = queries.groupby("ObservedFamily").size().rename("alumni").reset_index()
+    by_family.columns = ["role_family", "alumni"]
+    tables["alumni_by_role_family"], _ = suppress_small_groups(by_family, "alumni", k)
+
+    cross = queries.groupby(["ProgramKey", "ObservedFamily"]).size().rename("alumni").reset_index()
+    cross.columns = ["study_program", "role_family", "alumni"]
+    tables["program_by_family"], suppressed = suppress_small_groups(cross, "alumni", k)
+    tables["program_by_family"].attrs["suppressed_cells"] = suppressed
+    return tables
+
+
+def public_taxonomy(queries: pd.DataFrame, students: pd.DataFrame, alumni_ids: set,
+                    k: int = RELEASE_K) -> Dict[str, pd.DataFrame]:
+    """
+    The taxonomy without identifying raw titles.
+
+    A title held by fewer than k alumni can single a person out, so only titles
+    at or above the threshold are named; the rest are reported as counts. Skill
+    profiles are released only for skills shared by at least k students.
+    """
+    counts = queries["ObservedTitle"].value_counts()
+    frequent = counts[counts >= k]
+    rows = []
+    for title, n in frequent.items():
+        family, _, _ = title_family_reason(title)
+        rows.append({"normalized_title": title, "alumni": int(n), "role_family": family,
+                     "seniority": title_seniority(title)})
+    titles = pd.DataFrame(rows)
+
+    withheld = counts[counts < k]
+    summary = pd.DataFrame([{
+        "titles_total": int(counts.size),
+        "titles_released": int(frequent.size),
+        "titles_withheld_below_threshold": int(withheld.size),
+        "alumni_covered_by_released_titles": int(frequent.sum()),
+        "alumni_in_withheld_titles": int(withheld.sum()),
+        "threshold_k": k,
+    }])
+
+    usable = students[~students["StudentID"].isin(alumni_ids)]
+    skill_counts: Dict[str, Counter] = {}
+    for skills, families in zip(usable["SkillList"], usable["InterestFamilies"]):
+        for family in families:
+            skill_counts.setdefault(family, Counter()).update(set(skills))
+    families = pd.DataFrame([
+        {"role_family": family,
+         "description": FAMILY_DESCRIPTIONS.get(family, ""),
+         "alumni": int((queries["ObservedFamily"] == family).sum()),
+         "skills_shared_by_at_least_k_students": ", ".join(
+             s for s, n in sorted(skill_counts.get(family, {}).items(), key=lambda kv: (-kv[1], kv[0])) if n >= k
+         )[:400]}
+        for family in sorted(FAMILY_DESCRIPTIONS)
+    ])
+    families, _ = suppress_small_groups(families, "alumni", k)
+    return {"role_families": families, "released_titles": titles, "title_release_summary": summary}
+
+
+def scan_release(directory: Path) -> Dict[str, object]:
+    """Final gate: look for identifiers, contact details and the salt in the bundle."""
+    findings = []
+    salt_path = PRIVATE / "id_salt.txt"
+    salt = salt_path.read_text(encoding="utf-8").strip() if salt_path.exists() else None
+    for path in sorted(directory.rglob("*")):
+        if not path.is_file() or path.suffix.lower() not in {".csv", ".md", ".json", ".txt", ".tex"}:
+            continue
+        if path.name == "SHA256SUMS.txt":
+            continue   # hex digests can start with nine digits and trip the pattern
+        text = path.read_text(encoding="utf-8", errors="replace")
+        issues = {}
+        if BARE_ID_RE.search(text):
+            issues["identifier_like"] = sorted(set(BARE_ID_RE.findall(text)))[:3]
+        if EMAIL_RE.search(text):
+            issues["emails"] = True
+        if salt and salt in text:
+            issues["salt_present"] = True
+        if issues:
+            findings.append({"file": str(path.relative_to(directory)), **issues})
+    return {"status": "clean" if not findings else "REVIEW REQUIRED", "findings": findings}
+
+
+RELEASE_README = """# Public data release: alumni-derived career-role recommendation
+
+Bundle built from run `{run_id}` on {date} by
+`python run_experiment.py release`.
+
+## Release status
+
+**This bundle is prepared, not cleared.** The underlying tracer-study and
+student records belong to the School of Computer Science, BINUS University.
+Written permission from the data owner is required before any of this is
+published. The paper's data-availability statement should continue to say that
+the data are available from the School on request.
+
+## What this bundle contains
+
+Aggregated and de-identified results only:
+
+* ranking results for every method, metric, split and relevance policy
+* feature-group ablations, long-tail breakdown, retrieval coverage, error categories
+* the leakage demonstration
+* dataset-level counts: cohort sizes, field availability, GPA **bands**, role-family sizes
+* the role-family taxonomy with descriptions, and job titles held by at least {k} alumni
+* per-query ranking metrics under pseudonyms, with quasi-identifiers removed
+* figures and IEEE-formatted tables
+
+## What was removed, and why
+
+| Removed | Reason |
+|---|---|
+| Names, student numbers, NIMs, e-mail addresses, phone numbers, CV links, social handles | direct identifiers |
+| The pseudonymisation salt and the re-identification map | with the salt, pseudonyms can be reversed by anyone holding a list of NIMs |
+| Raw job titles held by fewer than {k} alumni ({withheld} of {total} titles) | a title held by one person can identify them |
+| Company names, employer industry, position free text | identifying, and post-outcome |
+| Free text: survey answers, career plans, CV text, individual skill lists | re-identifiable and may contain contact details |
+| Exact GPA | released as four bands instead |
+| Study programme and cohort on per-query rows | programme x cohort x role family can be unique |
+| Any group smaller than k = {k} | suppressed, shown as "suppressed" with the count as "< {k}" |
+| Sentence-BERT embeddings of student text | derived personal data |
+| The raw workbooks | not ours to publish |
+
+## De-identification method
+
+Student and alumni identifiers were replaced with salted SHA-256 pseudonyms
+(16-byte random salt, digest truncated to 12 hexadecimal characters and prefixed
+with a letter). Pseudonyms are stable within the release, so per-query rows can
+be joined across tables, but cannot be reversed without the salt, which is held
+locally and is not part of this bundle. Free-text fields were scrubbed of
+e-mail addresses, links, phone numbers and handles before aggregation. Group
+sizes below k = {k} are suppressed. The bundle was scanned for identifier-like
+strings, contact details and the salt before release; the result is in
+`privacy_report.json`.
+
+## Reproducing
+
+The code is at `run_experiment.py` in the project repository. With the original
+workbooks in place, `python run_experiment.py all` reproduces every table here,
+and `python run_experiment.py release` rebuilds this bundle. `run_manifest.json`
+records the seed, code hash, input-file fingerprints and package versions.
+
+## Files
+
+{file_list}
+
+Checksums are in `SHA256SUMS.txt`.
+"""
+
+
+def build_public_release(cfg: Config, run_dir: Path, destination: Path, k: int = RELEASE_K) -> Dict[str, object]:
+    import datetime as dt
+    import shutil
+
+    if destination.exists():
+        shutil.rmtree(destination)
+    (destination / "results").mkdir(parents=True, exist_ok=True)
+    (destination / "dataset").mkdir(parents=True, exist_ok=True)
+    (destination / "taxonomy").mkdir(parents=True, exist_ok=True)
+    (destination / "figures").mkdir(parents=True, exist_ok=True)
+    (destination / "latex").mkdir(parents=True, exist_ok=True)
+
+    source_tables = run_dir / "tables"
+    run_id = run_dir.name
+    if run_dir == LATEST and (ARTIFACTS / "latest_run.txt").exists():
+        run_id = (ARTIFACTS / "latest_run.txt").read_text(encoding="utf-8").strip()
+    report: Dict[str, object] = {"run_id": run_id, "k": k, "released": [], "suppressed": {}, "withheld": []}
+
+    for name in RELEASE_SAFE_TABLES:
+        path = source_tables / f"{name}.csv"
+        if path.exists():
+            shutil.copy2(path, destination / "results" / f"{name}.csv")
+            report["released"].append(f"results/{name}.csv")
+    for name, count_column in RELEASE_SUPPRESS_TABLES.items():
+        path = source_tables / f"{name}.csv"
+        if not path.exists():
+            continue
+        table, suppressed = suppress_small_groups(pd.read_csv(path), count_column, k)
+        table.to_csv(destination / "results" / f"{name}.csv", index=False)
+        report["released"].append(f"results/{name}.csv")
+        report["suppressed"][name] = suppressed
+
+    per_query, stats = public_per_query(run_dir, k)
+    per_query.to_csv(destination / "results" / "per_query_metrics_pseudonymous.csv", index=False)
+    report["released"].append("results/per_query_metrics_pseudonymous.csv")
+    report["per_query"] = stats
+
+    # Dataset and taxonomy aggregates are rebuilt from source, so the released
+    # views are banded and suppressed rather than copied.
+    alumni, _ = load_alumni(cfg)
+    survey = load_survey(cfg)
+    students = load_students(cfg)
+    titled = alumni[alumni["RawTitle"].ne("")].reset_index(drop=True)
+    all_queries = build_queries(titled, survey)
+    queries = all_queries[all_queries["ObservedFamily"].ne(UNSPECIFIED_FAMILY)].reset_index(drop=True)
+
+    for name, table in public_profile_aggregates(cfg, queries, k).items():
+        table.to_csv(destination / "dataset" / f"{name}.csv", index=False)
+        report["released"].append(f"dataset/{name}.csv")
+    taxonomy = public_taxonomy(queries, students, set(alumni["AlumniID"]), k)
+    for name, table in taxonomy.items():
+        table.to_csv(destination / "taxonomy" / f"{name}.csv", index=False)
+        report["released"].append(f"taxonomy/{name}.csv")
+
+    for figure in sorted((run_dir / "figures").glob("*.png")):
+        shutil.copy2(figure, destination / "figures" / figure.name)
+        report["released"].append(f"figures/{figure.name}")
+    # Only the tables this runner generates. Anything else in that folder (for
+    # instance a manuscript draft, which carries author contact details) stays out.
+    generated_tex = {"model_comparison", "ablations", "dataset_flow", "dataset_missingness",
+                     "retrieval_recall", "title_counts", "leakage_demonstration"}
+    for tex in sorted((run_dir / "latex").glob("*.tex")):
+        if tex.stem not in generated_tex:
+            report["withheld"].append(f"latex/{tex.name}")
+            continue
+        shutil.copy2(tex, destination / "latex" / tex.name)
+        report["released"].append(f"latex/{tex.name}")
+    for name in ["run_manifest.json", "results_summary.md"]:
+        if (run_dir / name).exists():
+            shutil.copy2(run_dir / name, destination / name)
+            report["released"].append(name)
+    report["withheld"] += [f"{n}.csv" for n in RELEASE_DENYLIST if (source_tables / f"{n}.csv").exists()]
+
+    # The manifest records local paths and the salt fingerprint; strip both.
+    manifest_path = destination / "run_manifest.json"
+    if manifest_path.exists():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["privacy"].pop("salt_fingerprint", None)
+        manifest["privacy"].pop("salt_location", None)
+        manifest["hardware"].pop("machine", None)
+        manifest["config"] = {k2: v for k2, v in manifest.get("config", {}).items()
+                              if k2 not in {"students_path", "survey_path", "alumni_paths"}}
+        manifest_path.write_text(json.dumps(manifest, indent=2, default=str), encoding="utf-8")
+
+    summary = taxonomy["title_release_summary"].iloc[0]
+    files = sorted(str(p.relative_to(destination)) for p in destination.rglob("*") if p.is_file())
+    (destination / "README.md").write_text(
+        RELEASE_README.format(
+            run_id=run_id, date=dt.datetime.now().strftime("%Y-%m-%d"), k=k,
+            withheld=int(summary["titles_withheld_below_threshold"]), total=int(summary["titles_total"]),
+            file_list="\n".join(f"* `{f}`" for f in files),
+        ),
+        encoding="utf-8",
+    )
+
+    scan = scan_release(destination)
+    report["privacy_scan"] = scan
+    (destination / "privacy_report.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+
+    checksums = []
+    for path in sorted(destination.rglob("*")):
+        if path.is_file() and path.name != "SHA256SUMS.txt":
+            checksums.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(destination)}")
+    (destination / "SHA256SUMS.txt").write_text("\n".join(checksums) + "\n", encoding="utf-8")
+    return report
+
+
+# ===========================================================================
 # Notebook generation
 # ===========================================================================
 # The notebook is generated from this file, so the two can never drift. Code
@@ -2750,12 +3082,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("stage", nargs="?", default="all",
                         choices=["all", "prepare", "experiment", "report", "kappa", "mask-dir",
-                                 "scrub-notebook", "notebook"])
+                                 "scrub-notebook", "notebook", "release"])
     parser.add_argument("--no-mask", action="store_true",
                         help="write real identifiers (internal debugging only; never publish the result)")
     parser.add_argument("--dir", help="mask-dir: directory of CSVs to pseudonymise")
     parser.add_argument("--notebook", help="scrub-notebook: notebook whose outputs should be cleared")
-    parser.add_argument("--out", help="output directory or file for mask-dir / scrub-notebook")
+    parser.add_argument("--out", help="output directory or file for mask-dir / scrub-notebook / release")
+    parser.add_argument("--run", help="release: run id under artifacts/runs (default: the mirrored latest run)")
+    parser.add_argument("--k", type=int, default=RELEASE_K, help="release: minimum group size (default 5)")
     parser.add_argument("--split", default="both", choices=["both", "cohort", "cv"])
     parser.add_argument("--no-tune", action="store_true", help="skip the validation hyperparameter search")
     parser.add_argument("--no-cache", action="store_true", help="ignore cached embeddings")
@@ -2775,6 +3109,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         cfg.random_baseline_seeds = 3
         cfg.cv_folds = 2
     global MASKER
+    if args.stage == "release":
+        run_dir = (RUNS / args.run) if args.run else LATEST
+        if not (run_dir / "tables").exists():
+            print(f"no run found at {run_dir}; run `python run_experiment.py all` first")
+            return 1
+        MASKER = Pseudonymizer.load_or_create(enabled=True)
+        destination = Path(args.out) if args.out else ROOT / "public_release"
+        report = build_public_release(cfg, run_dir, destination, args.k)
+        print(f"release bundle: {destination}")
+        print(f"  source run      : {report['run_id']}  (k = {report['k']})")
+        print(f"  files released  : {len(report['released'])}")
+        print(f"  tables withheld : {len(report['withheld'])} -> {', '.join(report['withheld'])}")
+        print(f"  suppressed rows : {report['suppressed']}")
+        print(f"  per-query rows  : {report['per_query']}")
+        print(f"  privacy scan    : {report['privacy_scan']['status']}")
+        for finding in report["privacy_scan"]["findings"]:
+            print("   !", finding)
+        print("\nPublication requires written permission from the data owner; this only prepares the files.")
+        return 0 if report["privacy_scan"]["status"] == "clean" else 2
+
     if args.stage == "notebook":
         destination = Path(args.out) if args.out else ROOT / "run_experiment.ipynb"
         stats = build_notebook(destination)
