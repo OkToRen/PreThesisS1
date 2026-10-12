@@ -4,9 +4,13 @@
 
 !.gitignore
 !README.md
+!findings.md
 !requirements.txt
 !alumni_job_title_recommender.ipynb
 !script.py
+!run_experiment.py
+!test_run_experiment.py
+!run_experiment.ipynb
 
 # Private/raw data and generated artifacts.
 *.xlsx
@@ -15,7 +19,14 @@
 artifacts/
 data/
 outputs/
+paper_results/
+paper_results_v2/
 alumni_job_title_recommender_xlsx_matched.ipynb
+alumni_job_title_recommender_xlsx_matched2.ipynb
+# Executed copies and masked exports are regenerable and may carry outputs.
+run_experiment.executed.ipynb
+*.shareable.ipynb
+*_masked/
 
 # Local environments and runtime files.
 venv/
