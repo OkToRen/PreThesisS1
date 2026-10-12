@@ -110,7 +110,8 @@ EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+")
 # ".net" is deliberately absent so skills like "asp.net" survive.
 URL_RE = re.compile(r"(?:https?://|www\.)\S+|\b(?:[\w-]+\.)+(?:com|co|id|org|io|me|dev|site|xyz)\b(?:/\S*)?", re.I)
 # The lookbehind also excludes letters, so a digit run inside an existing
-# pseudonym (ALM-G061001228a67) is never rewritten: masking stays idempotent.
+# pseudonym (for example ALM-A0612a4bf91c3) is never rewritten, so masking
+# stays idempotent.
 PHONE_RE = re.compile(r"(?<![A-Za-z0-9.])(?:\+?62|0)\d{8,13}(?!\d)")
 HANDLE_RE = re.compile(r"(?<![\w.])@[A-Za-z0-9_]{3,}")
 # A standalone 9-11 digit run. The lookbehind keeps it from matching the
