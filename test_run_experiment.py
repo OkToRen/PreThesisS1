@@ -462,6 +462,20 @@ class TestPseudonymization(unittest.TestCase):
         self.assertFalse(rx.BARE_ID_RE.search("0.037996862"))
         self.assertTrue(rx.BARE_ID_RE.search("student 9000000001."))   # still catches a real NIM
 
+    def test_masking_is_idempotent(self):
+        """Masking an already-masked table must not alter it (folders get re-masked)."""
+        frame = pd.DataFrame({
+            "qid": ["9000000001", "9000000002"],
+            "pair": ["9000000001 -> it support", "9000000002 -> data engineer"],
+            "notes": ["wa 081234567890 and mail a@b.com", "score 0.037996862"],
+        })
+        once = self.masker.mask_frame(frame)
+        twice = self.masker.mask_frame(once)
+        pd.testing.assert_frame_equal(once, twice)
+        self.assertNotIn("[phone]", once["qid"].iloc[0])
+        self.assertIn("[phone]", once["notes"].iloc[0])
+        self.assertIn("0.037996862", once["notes"].iloc[1])
+
     def test_disabled_masker_is_a_passthrough(self):
         off = rx.Pseudonymizer(salt="s", enabled=False)
         frame = pd.DataFrame({"qid": ["9000000001"]})

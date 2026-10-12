@@ -102,12 +102,16 @@ ID_COLUMN_KINDS = {
     "studentid": "student", "student_id": "student", "respondent_id": "respondent",
 }
 ID_PREFIXES = {"alumni": "ALM", "student": "STU", "respondent": "RSP"}
+# Recognises this scheme's own output, so masking is idempotent.
+PSEUDONYM_RE = re.compile(r"(?:ALM|STU|RSP|ID)-[A-Z][0-9a-f]{12}")
 
 EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+")
 # Domain-like tokens, including personal sites such as "name-surname.carrd.co/home".
 # ".net" is deliberately absent so skills like "asp.net" survive.
 URL_RE = re.compile(r"(?:https?://|www\.)\S+|\b(?:[\w-]+\.)+(?:com|co|id|org|io|me|dev|site|xyz)\b(?:/\S*)?", re.I)
-PHONE_RE = re.compile(r"(?<![\d.])(?:\+?62|0)\d{8,13}(?!\d)")
+# The lookbehind also excludes letters, so a digit run inside an existing
+# pseudonym (ALM-G061001228a67) is never rewritten: masking stays idempotent.
+PHONE_RE = re.compile(r"(?<![A-Za-z0-9.])(?:\+?62|0)\d{8,13}(?!\d)")
 HANDLE_RE = re.compile(r"(?<![\w.])@[A-Za-z0-9_]{3,}")
 # A standalone 9-11 digit run. The lookbehind keeps it from matching the
 # fractional part of a float such as 0.037996862, and the lookahead keeps it
@@ -150,6 +154,8 @@ class Pseudonymizer:
         text = normalize_text(raw)
         if not self.enabled or not text:
             return raw
+        if PSEUDONYM_RE.fullmatch(text):
+            return raw   # already pseudonymised; re-masking must not re-code it
         key = (kind, text)
         if key not in self.mapping:
             digest = hashlib.sha256(f"{self.salt}|{kind}|{text}".encode()).hexdigest()
