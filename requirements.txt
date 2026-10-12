@@ -10,3 +10,5 @@ matplotlib
 joblib
 jupyter
 ipykernel
+scipy
+nbconvert
