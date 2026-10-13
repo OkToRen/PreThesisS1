@@ -2388,16 +2388,51 @@ def public_profile_aggregates(cfg: Config, queries: pd.DataFrame, k: int = RELEA
 
 
 GPA_BANDS_COARSE = [(0.0, 3.50, "< 3.50"), (3.50, 4.01, ">= 3.50")]
-# Quasi-identifier generalisation ladder for the record-level release. Each
-# level is coarser than the last; a record climbs only as far as it must for its
-# equivalence class to reach k, and is dropped if even the top level is too small.
+UNSPECIFIED_RELEASE_FAMILY = "unspecified (not classified)"
+
+# Quasi-identifier generalisation ladder for the record-level release. Role
+# family is always kept; programme, cohort, GPA band, seniority and the survey
+# flag are coarsened step by step. A record climbs only as far as it must for
+# its combination to be shared by at least k alumni, and is dropped if even the
+# coarsest level leaves it below k.
 QI_LADDER = [
-    ("programme, GPA band, seniority, survey flag", lambda r: (r["study_program"], r["gpa_band"], r["seniority"], r["has_survey_profile"])),
-    ("programme, GPA band, survey flag", lambda r: (r["study_program"], r["gpa_band"], "any", r["has_survey_profile"])),
-    ("programme, coarse GPA band, survey flag", lambda r: (r["study_program"], r["gpa_coarse"], "any", r["has_survey_profile"])),
-    ("programme, survey flag", lambda r: (r["study_program"], "any", "any", r["has_survey_profile"])),
-    ("coarse GPA band, survey flag", lambda r: ("any", r["gpa_coarse"], "any", r["has_survey_profile"])),
-    ("role family only", lambda r: ("any", "any", "any", "any")),
+    ("programme, cohort, GPA band, seniority, survey flag",
+     lambda r: (r["study_program"], r["cohort"], r["gpa_band"], r["seniority"], r["has_survey_profile"])),
+    ("programme, cohort, GPA band, survey flag",
+     lambda r: (r["study_program"], r["cohort"], r["gpa_band"], "any", r["has_survey_profile"])),
+    ("programme, cohort, coarse GPA band, survey flag",
+     lambda r: (r["study_program"], r["cohort"], r["gpa_coarse"], "any", r["has_survey_profile"])),
+    ("programme, GPA band, seniority, survey flag",
+     lambda r: (r["study_program"], "any", r["gpa_band"], r["seniority"], r["has_survey_profile"])),
+    ("programme, GPA band, survey flag",
+     lambda r: (r["study_program"], "any", r["gpa_band"], "any", r["has_survey_profile"])),
+    ("programme, coarse GPA band, survey flag",
+     lambda r: (r["study_program"], "any", r["gpa_coarse"], "any", r["has_survey_profile"])),
+    ("programme, survey flag",
+     lambda r: (r["study_program"], "any", "any", "any", r["has_survey_profile"])),
+    ("coarse GPA band, survey flag",
+     lambda r: ("any", "any", r["gpa_coarse"], "any", r["has_survey_profile"])),
+    ("role family only",
+     lambda r: ("any", "any", "any", "any", "any")),
+]
+QI_COLUMNS = ["role_family", "study_program", "cohort", "gpa_band", "seniority", "has_survey_profile"]
+
+# Each line of the release checklist, the action taken, and where to verify it.
+RELEASE_CHECKLIST = [
+    ("Direct identifiers: names, student IDs, NIMs, e-mails, phones, CV links, handles",
+     "removed", "no identifier column is carried; row ids are a shuffled counter unrelated to any NIM"),
+    ("The SHA-256 pseudonymisation salt",
+     "not in this file", "no pseudonyms here at all, so the salt cannot reverse anything in it"),
+    ("Company names and raw job titles",
+     "removed", "only one of 24 role families per row; no employer field"),
+    ("Free text: survey answers, career plans, CV text",
+     "removed", "reduced to has_survey_profile, yes or no"),
+    ("Exact GPA",
+     "banded", "four bands, coarsened to two or dropped where a class needs it"),
+    ("Rare combinations of programme, cohort, family and GPA",
+     "generalised then dropped", "every combination is shared by at least k alumni; see kanonymity_classes.csv"),
+    ("Embeddings of student text",
+     "not in this file", "no derived vectors are released"),
 ]
 
 
@@ -2411,68 +2446,68 @@ def gpa_band(value: float, bands) -> str:
     return "unknown"
 
 
-def public_record_level(queries: pd.DataFrame, cfg: Config, k: int = RELEASE_K) -> Tuple[pd.DataFrame, pd.DataFrame, Dict[str, object]]:
+def public_record_level(queries: pd.DataFrame, cfg: Config,
+                        k: int = RELEASE_K) -> Tuple[pd.DataFrame, pd.DataFrame, Dict[str, object]]:
     """
-    One row per labelled alumnus, k-anonymous on its quasi-identifiers.
+    One row per alumnus from the raw workbooks, k-anonymous on its quasi-identifiers.
 
-    The release carries no exact GPA, no cohort, no raw title and no free text,
-    so the only quasi-identifiers left are study programme, GPA band, seniority
-    and whether a pre-graduation survey was answered. Those four are generalised
-    per record along QI_LADDER until the record shares its combination with at
-    least k - 1 others; records that never reach k are dropped.
+    Nothing identifying is carried: no NIM, no name, no employer, no raw title,
+    no exact GPA and no free text. What is left - programme, cohort, GPA band,
+    seniority, survey flag - is generalised per record along QI_LADDER until the
+    record shares its combination with at least k - 1 others. Records that never
+    reach k are dropped rather than released.
 
-    The identifier is a fresh sequential number drawn in a seeded shuffle, not
-    the salted pseudonym used elsewhere in the bundle, so these rows cannot be
-    joined back to the per-query metrics.
+    The row identifier is a fresh sequential number drawn in a seeded shuffle,
+    not the salted pseudonym used elsewhere, so these rows cannot be joined back
+    to the per-query metrics to rebuild a fuller profile.
     """
-    families = queries["ObservedFamily"].value_counts()
-    small_families = set(families[families < k].index)
+    family = queries["ObservedFamily"].astype(str).replace(UNSPECIFIED_FAMILY, UNSPECIFIED_RELEASE_FAMILY)
+    sizes = family.value_counts()
+    small_families = set(sizes[sizes < k].index)
 
     base = pd.DataFrame({
-        "study_program": queries["ProgramKey"].astype(str),
+        "study_program": queries["ProgramKey"].astype(str).replace("", "unknown"),
+        "cohort": queries["Cohort"].astype(str).replace("", "unknown"),
         "gpa_band": [gpa_band(v, GPA_BANDS) for v in queries["GPA"]],
         "gpa_coarse": [gpa_band(v, GPA_BANDS_COARSE) for v in queries["GPA"]],
         "seniority": queries["Seniority"].astype(str).replace("", "unspecified"),
         "has_survey_profile": np.where(queries["HasSurvey"].to_numpy(), "yes", "no"),
-        "role_family": [("suppressed (small family)" if f in small_families else f)
-                        for f in queries["ObservedFamily"]],
+        "role_family": [("suppressed (small family)" if f in small_families else f) for f in family],
     })
 
-    # Climb the ladder: a class is only final once it holds at least k records.
+    # Climb the ladder: a class is final only once it holds at least k records.
     pending = list(range(len(base)))
-    assigned: Dict[int, Tuple[int, Tuple[str, str, str, str]]] = {}
+    assigned = {}
+    rows_view = base.to_dict("records")
     for level, (_, recode) in enumerate(QI_LADDER):
         if not pending:
             break
-        keys = {i: (base.iloc[i]["role_family"],) + recode(base.iloc[i]) for i in pending}
-        sizes = Counter(keys.values())
+        keys = {i: (rows_view[i]["role_family"],) + recode(rows_view[i]) for i in pending}
+        counts = Counter(keys.values())
         still = []
         for i in pending:
-            if sizes[keys[i]] >= k:
+            if counts[keys[i]] >= k:
                 assigned[i] = (level, keys[i])
             else:
                 still.append(i)
         pending = still
 
-    rows = []
-    for i, (level, key) in sorted(assigned.items()):
-        family, program, band, seniority, survey = key
-        rows.append({"role_family": family, "study_program": program, "gpa_band": band,
-                     "seniority": seniority, "has_survey_profile": survey,
-                     "generalisation_level": QI_LADDER[level][0]})
-    records = pd.DataFrame(rows)
+    rows = [dict(zip(QI_COLUMNS, key), generalisation_level=QI_LADDER[level][0])
+            for level, key in (assigned[i] for i in sorted(assigned))]
+    records = pd.DataFrame(rows, columns=QI_COLUMNS + ["generalisation_level"])
     if records.empty:
-        return records, pd.DataFrame(), {"rows": 0, "dropped": len(base), "k": k}
+        return records, pd.DataFrame(), {"rows": 0, "source_rows": int(len(base)),
+                                         "dropped_below_k": int(len(base)), "k": k}
 
     rng = np.random.default_rng(cfg.random_state)
     records = records.iloc[rng.permutation(len(records))].reset_index(drop=True)
     records.insert(0, "record_id", [f"REC-{n:05d}" for n in range(1, len(records) + 1)])
 
-    qi = ["role_family", "study_program", "gpa_band", "seniority", "has_survey_profile"]
-    classes = (records.groupby(qi + ["generalisation_level"], observed=True)
+    classes = (records.groupby(QI_COLUMNS + ["generalisation_level"], observed=True)
                .size().rename("records").reset_index().sort_values("records", ascending=False))
     stats = {
         "rows": int(len(records)),
+        "source_rows": int(len(base)),
         "dropped_below_k": int(len(base) - len(records)),
         "equivalence_classes": int(len(classes)),
         "smallest_class": int(classes["records"].min()),
@@ -2480,8 +2515,25 @@ def public_record_level(queries: pd.DataFrame, cfg: Config, k: int = RELEASE_K) 
         "records_by_generalisation_level": {str(level): int(n) for level, n
                                             in records["generalisation_level"].value_counts().items()},
         "families_suppressed": len(small_families),
+        "cohort_retained_rows": int((records["cohort"] != "any").sum()),
     }
     return records, classes, stats
+
+
+def release_checklist(stats) -> pd.DataFrame:
+    """The release checklist as a table, so a reader can audit the file against it."""
+    rows = [{"requirement": requirement, "action": action, "evidence": evidence}
+            for requirement, action, evidence in RELEASE_CHECKLIST]
+    rows.append({"requirement": "Written permission from the data owner",
+                 "action": "outstanding",
+                 "evidence": "BINUS School of Computer Science owns these records; do not publish "
+                             "this file before permission is granted in writing"})
+    rows.append({"requirement": f"Minimum group size k = {stats.get('k')}",
+                 "action": "enforced",
+                 "evidence": f"{stats.get('rows')} of {stats.get('source_rows')} rows released; "
+                             f"smallest class {stats.get('smallest_class')}; "
+                             f"{stats.get('dropped_below_k')} rows dropped"})
+    return pd.DataFrame(rows)
 
 
 def public_taxonomy(queries: pd.DataFrame, students: pd.DataFrame, alumni_ids: set,
@@ -2681,10 +2733,14 @@ def build_public_release(cfg: Config, run_dir: Path, destination: Path, k: int =
         table.to_csv(destination / "dataset" / f"{name}.csv", index=False)
         report["released"].append(f"dataset/{name}.csv")
 
-    records, classes, record_stats = public_record_level(queries, cfg, k)
+    # Every alumnus with a recorded outcome, including the titles the taxonomy
+    # could not classify, so the released file matches the raw workbooks in scope.
+    records, classes, record_stats = public_record_level(all_queries, cfg, k)
     records.to_csv(destination / "dataset" / "alumni_records_deidentified.csv", index=False)
     classes.to_csv(destination / "dataset" / "kanonymity_classes.csv", index=False)
-    report["released"] += ["dataset/alumni_records_deidentified.csv", "dataset/kanonymity_classes.csv"]
+    release_checklist(record_stats).to_csv(destination / "dataset" / "checklist_compliance.csv", index=False)
+    report["released"] += ["dataset/alumni_records_deidentified.csv", "dataset/kanonymity_classes.csv",
+                           "dataset/checklist_compliance.csv"]
     report["record_level"] = record_stats
     taxonomy = public_taxonomy(queries, students, set(alumni["AlumniID"]), k)
     for name, table in taxonomy.items():
@@ -3197,7 +3253,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("stage", nargs="?", default="all",
                         choices=["all", "prepare", "experiment", "report", "kappa", "mask-dir",
-                                 "scrub-notebook", "notebook", "release"])
+                                 "scrub-notebook", "notebook", "release", "dataset"])
     parser.add_argument("--no-mask", action="store_true",
                         help="write real identifiers (internal debugging only; never publish the result)")
     parser.add_argument("--dir", help="mask-dir: directory of CSVs to pseudonymise")
@@ -3224,6 +3280,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         cfg.random_baseline_seeds = 3
         cfg.cv_folds = 2
     global MASKER
+    if args.stage == "dataset":
+        destination = Path(args.out) if args.out else ROOT / "public_release" / "dataset"
+        destination.mkdir(parents=True, exist_ok=True)
+        alumni, _ = load_alumni(cfg)
+        titled = alumni[alumni["RawTitle"].ne("")].reset_index(drop=True)
+        records, classes, stats = public_record_level(build_queries(titled, load_survey(cfg)), cfg, args.k)
+        target = destination / "alumni_records_deidentified.csv"
+        records.to_csv(target, index=False)
+        classes.to_csv(destination / "kanonymity_classes.csv", index=False)
+        release_checklist(stats).to_csv(destination / "checklist_compliance.csv", index=False)
+        findings = verify_no_identifiers(destination)
+        print(f"de-identified dataset: {target}")
+        print(f"  rows released   : {stats['rows']} of {stats['source_rows']} "
+              f"({stats['dropped_below_k']} dropped below k = {stats['k']})")
+        print(f"  columns         : {', '.join(records.columns)}")
+        print(f"  classes         : {stats['equivalence_classes']}, smallest {stats['smallest_class']}")
+        print(f"  cohort retained : {stats['cohort_retained_rows']} rows")
+        for level, n in stats["records_by_generalisation_level"].items():
+            print(f"      {n:>5}  {level}")
+        print(f"  identifier scan : {'clean' if not findings else findings}")
+        print("\nPublication requires written permission from the data owner; this only prepares the file.")
+        return 0 if not findings else 2
+
     if args.stage == "release":
         run_dir = (RUNS / args.run) if args.run else LATEST
         if not (run_dir / "tables").exists():
