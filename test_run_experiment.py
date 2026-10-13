@@ -517,6 +517,63 @@ class TestPseudonymization(unittest.TestCase):
             self.assertIn("print(1)", written)
 
 
+class TestRecordLevelRelease(unittest.TestCase):
+    """The record-level file is the only per-person file in the bundle."""
+
+    @staticmethod
+    def make_queries(n_common=40, n_rare=3):
+        rows = []
+        for i in range(n_common):
+            rows.append({"ProgramKey": "computer science", "GPA": 3.6, "Seniority": "unspecified",
+                         "HasSurvey": False, "ObservedFamily": "software engineer"})
+        # A programme and family combination held by too few people to release.
+        for i in range(n_rare):
+            rows.append({"ProgramKey": "network technology", "GPA": 2.4, "Seniority": "lead",
+                         "HasSurvey": True, "ObservedFamily": "software engineer"})
+        return pd.DataFrame(rows)
+
+    def test_every_equivalence_class_reaches_k(self):
+        queries = self.make_queries()
+        records, classes, stats = rx.public_record_level(queries, rx.Config(), k=5)
+        qi = ["role_family", "study_program", "gpa_band", "seniority", "has_survey_profile"]
+        sizes = records.groupby(qi, observed=True).size()
+        self.assertGreaterEqual(int(sizes.min()), 5)
+        self.assertEqual(int(classes["records"].min()), int(sizes.min()))
+        self.assertEqual(stats["smallest_class"], int(sizes.min()))
+
+    def test_records_below_k_are_dropped_not_generalised_away(self):
+        queries = self.make_queries(n_common=40, n_rare=3)
+        records, _, stats = rx.public_record_level(queries, rx.Config(), k=5)
+        # The three rare rows cannot reach k even at the coarsest level, because
+        # climbing merges them only with each other (the common rows are already final).
+        self.assertEqual(stats["dropped_below_k"], 3)
+        self.assertEqual(len(records), 40)
+        self.assertNotIn("network technology", set(records["study_program"]))
+
+    def test_no_exact_gpa_cohort_or_pseudonym_survives(self):
+        queries = self.make_queries()
+        records, _, _ = rx.public_record_level(queries, rx.Config(), k=5)
+        self.assertEqual(set(records.columns),
+                         {"record_id", "role_family", "study_program", "gpa_band",
+                          "seniority", "has_survey_profile", "generalisation_level"})
+        text = records.to_csv(index=False)
+        self.assertNotIn("3.6", text)
+        self.assertIsNone(rx.BARE_ID_RE.search(text))
+        self.assertFalse(any(rx.PSEUDONYM_RE.search(str(v)) for v in records["record_id"]))
+
+    def test_record_ids_are_a_shuffled_sequence(self):
+        queries = self.make_queries()
+        records, _, _ = rx.public_record_level(queries, rx.Config(), k=5)
+        self.assertEqual(list(records["record_id"]),
+                         [f"REC-{n:05d}" for n in range(1, len(records) + 1)])
+
+    def test_gpa_banding_handles_missing_and_edges(self):
+        self.assertEqual(rx.gpa_band(float("nan"), rx.GPA_BANDS), "unknown")
+        self.assertEqual(rx.gpa_band(3.50, rx.GPA_BANDS), ">= 3.50")
+        self.assertEqual(rx.gpa_band(2.99, rx.GPA_BANDS), "2.75-2.99")
+        self.assertEqual(rx.gpa_band(3.49, rx.GPA_BANDS_COARSE), "< 3.50")
+
+
 class TestRunIdentity(unittest.TestCase):
     def test_file_fingerprint_detects_content_change(self):
         import tempfile

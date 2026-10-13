@@ -2387,6 +2387,103 @@ def public_profile_aggregates(cfg: Config, queries: pd.DataFrame, k: int = RELEA
     return tables
 
 
+GPA_BANDS_COARSE = [(0.0, 3.50, "< 3.50"), (3.50, 4.01, ">= 3.50")]
+# Quasi-identifier generalisation ladder for the record-level release. Each
+# level is coarser than the last; a record climbs only as far as it must for its
+# equivalence class to reach k, and is dropped if even the top level is too small.
+QI_LADDER = [
+    ("programme, GPA band, seniority, survey flag", lambda r: (r["study_program"], r["gpa_band"], r["seniority"], r["has_survey_profile"])),
+    ("programme, GPA band, survey flag", lambda r: (r["study_program"], r["gpa_band"], "any", r["has_survey_profile"])),
+    ("programme, coarse GPA band, survey flag", lambda r: (r["study_program"], r["gpa_coarse"], "any", r["has_survey_profile"])),
+    ("programme, survey flag", lambda r: (r["study_program"], "any", "any", r["has_survey_profile"])),
+    ("coarse GPA band, survey flag", lambda r: ("any", r["gpa_coarse"], "any", r["has_survey_profile"])),
+    ("role family only", lambda r: ("any", "any", "any", "any")),
+]
+
+
+def gpa_band(value: float, bands) -> str:
+    """Band an exact GPA; 'unknown' when it is missing or out of range."""
+    if value is None or not np.isfinite(value):
+        return "unknown"
+    for low, high, label in bands:
+        if low <= value < high:
+            return label
+    return "unknown"
+
+
+def public_record_level(queries: pd.DataFrame, cfg: Config, k: int = RELEASE_K) -> Tuple[pd.DataFrame, pd.DataFrame, Dict[str, object]]:
+    """
+    One row per labelled alumnus, k-anonymous on its quasi-identifiers.
+
+    The release carries no exact GPA, no cohort, no raw title and no free text,
+    so the only quasi-identifiers left are study programme, GPA band, seniority
+    and whether a pre-graduation survey was answered. Those four are generalised
+    per record along QI_LADDER until the record shares its combination with at
+    least k - 1 others; records that never reach k are dropped.
+
+    The identifier is a fresh sequential number drawn in a seeded shuffle, not
+    the salted pseudonym used elsewhere in the bundle, so these rows cannot be
+    joined back to the per-query metrics.
+    """
+    families = queries["ObservedFamily"].value_counts()
+    small_families = set(families[families < k].index)
+
+    base = pd.DataFrame({
+        "study_program": queries["ProgramKey"].astype(str),
+        "gpa_band": [gpa_band(v, GPA_BANDS) for v in queries["GPA"]],
+        "gpa_coarse": [gpa_band(v, GPA_BANDS_COARSE) for v in queries["GPA"]],
+        "seniority": queries["Seniority"].astype(str).replace("", "unspecified"),
+        "has_survey_profile": np.where(queries["HasSurvey"].to_numpy(), "yes", "no"),
+        "role_family": [("suppressed (small family)" if f in small_families else f)
+                        for f in queries["ObservedFamily"]],
+    })
+
+    # Climb the ladder: a class is only final once it holds at least k records.
+    pending = list(range(len(base)))
+    assigned: Dict[int, Tuple[int, Tuple[str, str, str, str]]] = {}
+    for level, (_, recode) in enumerate(QI_LADDER):
+        if not pending:
+            break
+        keys = {i: (base.iloc[i]["role_family"],) + recode(base.iloc[i]) for i in pending}
+        sizes = Counter(keys.values())
+        still = []
+        for i in pending:
+            if sizes[keys[i]] >= k:
+                assigned[i] = (level, keys[i])
+            else:
+                still.append(i)
+        pending = still
+
+    rows = []
+    for i, (level, key) in sorted(assigned.items()):
+        family, program, band, seniority, survey = key
+        rows.append({"role_family": family, "study_program": program, "gpa_band": band,
+                     "seniority": seniority, "has_survey_profile": survey,
+                     "generalisation_level": QI_LADDER[level][0]})
+    records = pd.DataFrame(rows)
+    if records.empty:
+        return records, pd.DataFrame(), {"rows": 0, "dropped": len(base), "k": k}
+
+    rng = np.random.default_rng(cfg.random_state)
+    records = records.iloc[rng.permutation(len(records))].reset_index(drop=True)
+    records.insert(0, "record_id", [f"REC-{n:05d}" for n in range(1, len(records) + 1)])
+
+    qi = ["role_family", "study_program", "gpa_band", "seniority", "has_survey_profile"]
+    classes = (records.groupby(qi + ["generalisation_level"], observed=True)
+               .size().rename("records").reset_index().sort_values("records", ascending=False))
+    stats = {
+        "rows": int(len(records)),
+        "dropped_below_k": int(len(base) - len(records)),
+        "equivalence_classes": int(len(classes)),
+        "smallest_class": int(classes["records"].min()),
+        "k": k,
+        "records_by_generalisation_level": {str(level): int(n) for level, n
+                                            in records["generalisation_level"].value_counts().items()},
+        "families_suppressed": len(small_families),
+    }
+    return records, classes, stats
+
+
 def public_taxonomy(queries: pd.DataFrame, students: pd.DataFrame, alumni_ids: set,
                     k: int = RELEASE_K) -> Dict[str, pd.DataFrame]:
     """
@@ -2471,8 +2568,15 @@ the data are available from the School on request.
 
 ## What this bundle contains
 
-Aggregated and de-identified results only:
+De-identified records and aggregated results only:
 
+* `dataset/alumni_records_deidentified.csv`: one row per labelled alumnus, with
+  study programme, GPA band, seniority, survey-response flag and role family.
+  The quasi-identifiers are generalised per record until every combination is
+  shared by at least {k} alumni, and `dataset/kanonymity_classes.csv` lists each
+  resulting equivalence class with its size so the guarantee can be checked.
+  Row identifiers are a fresh shuffled sequence, not the pseudonyms used in the
+  results tables, so these rows cannot be joined to the per-query metrics.
 * ranking results for every method, metric, split and relevance policy
 * feature-group ablations, long-tail breakdown, retrieval coverage, error categories
 * the leakage demonstration
@@ -2492,6 +2596,7 @@ Aggregated and de-identified results only:
 | Free text: survey answers, career plans, CV text, individual skill lists | re-identifiable and may contain contact details |
 | Exact GPA | released as four bands instead |
 | Study programme and cohort on per-query rows | programme x cohort x role family can be unique |
+| Cohort, exact seniority and survey flag on record rows, where needed | generalised per record until each quasi-identifier combination reaches k = {k} |
 | Any group smaller than k = {k} | suppressed, shown as "suppressed" with the count as "< {k}" |
 | Sentence-BERT embeddings of student text | derived personal data |
 | The raw workbooks | not ours to publish |
@@ -2504,7 +2609,10 @@ with a letter). Pseudonyms are stable within the release, so per-query rows can
 be joined across tables, but cannot be reversed without the salt, which is held
 locally and is not part of this bundle. Free-text fields were scrubbed of
 e-mail addresses, links, phone numbers and handles before aggregation. Group
-sizes below k = {k} are suppressed. The bundle was scanned for identifier-like
+sizes below k = {k} are suppressed. In the record-level file the quasi-identifiers
+are generalised along a fixed ladder, from programme with a four-way GPA band
+down to role family alone, and any record whose combination still falls below
+k is dropped rather than released. The bundle was scanned for identifier-like
 strings, contact details and the salt before release; the result is in
 `privacy_report.json`.
 
@@ -2572,6 +2680,12 @@ def build_public_release(cfg: Config, run_dir: Path, destination: Path, k: int =
     for name, table in public_profile_aggregates(cfg, queries, k).items():
         table.to_csv(destination / "dataset" / f"{name}.csv", index=False)
         report["released"].append(f"dataset/{name}.csv")
+
+    records, classes, record_stats = public_record_level(queries, cfg, k)
+    records.to_csv(destination / "dataset" / "alumni_records_deidentified.csv", index=False)
+    classes.to_csv(destination / "dataset" / "kanonymity_classes.csv", index=False)
+    report["released"] += ["dataset/alumni_records_deidentified.csv", "dataset/kanonymity_classes.csv"]
+    report["record_level"] = record_stats
     taxonomy = public_taxonomy(queries, students, set(alumni["AlumniID"]), k)
     for name, table in taxonomy.items():
         table.to_csv(destination / "taxonomy" / f"{name}.csv", index=False)
