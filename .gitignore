@@ -12,6 +12,7 @@
 !test_run_experiment.py
 !run_experiment.ipynb
 !program_cohort_analysis.py
+!export_model.py
 
 # Private/raw data and generated artifacts.
 *.xlsx
